@@ -1,0 +1,92 @@
+# a2ax — one gateway container plus the bundled mock upstream.
+#
+#   cp .env.example .env            # set A2AX_INBOUND_TOKEN
+#   docker compose up -d --build
+#   curl -s http://127.0.0.1:8080/.well-known/agent-card.json
+#   go run github.com/a2aproject/a2a-cli@latest send -a http://127.0.0.1:8080 \
+#     --auth "Bearer $A2AX_INBOUND_TOKEN" "hello from compose"
+#
+# Without A2AX_INBOUND_TOKEN the gateway exits at startup instead of running
+# open; `docker compose logs a2ax` shows the reason. `down`, `ps`, and `logs`
+# never require the token.
+#
+# The gateway mounts deploy/a2ax.docker.yml read-only. Point A2AX_CONFIG_FILE
+# at another file to change the declarative settings; the file must listen on
+# 0.0.0.0 inside the container. A2AX_PUBLIC_URL only overrides the Agent Card's
+# advertised base URL; it does not change the bind address.
+#
+# Compose-level variables are set in the shell (or a Compose .env), not by the
+# gateway's config loader:
+#   A2AX_BIND=127.0.0.1             host publish address
+#   A2AX_PORT=8080                  host publish port
+#   A2AX_PUBLIC_URL=http://127.0.0.1:8080
+#   A2AX_CONFIG_FILE=./deploy/a2ax.docker.yml
+#   A2AX_IMAGE=a2ax                 image name
+#   VERSION=dev                     image tag / build version
+#   BUILD_PROXY, GOPROXY, ALPINE_MIRROR, APK_TIMEOUT  optional build mirrors/proxy
+services:
+  a2ax:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        BUILD_PROXY: ${BUILD_PROXY:-}
+        GOPROXY: ${GOPROXY:-https://goproxy.cn,direct}
+        ALPINE_MIRROR: ${ALPINE_MIRROR:-https://mirrors.aliyun.com}
+        APK_TIMEOUT: ${APK_TIMEOUT:-60}
+    image: ${A2AX_IMAGE:-a2ax}:${VERSION:-dev}
+    container_name: a2ax
+    command:
+      - serve
+      - --config
+      - /etc/a2ax/a2ax.yml
+      - --env-file=
+      - --public-url
+      - ${A2AX_PUBLIC_URL:-http://127.0.0.1:8080}
+    environment:
+      # Read by server.auth.token_env in the mounted config. Empty => fail closed.
+      A2AX_INBOUND_TOKEN: ${A2AX_INBOUND_TOKEN:-}
+      # Present for custom configs that authenticate to their upstream; the
+      # bundled demo upstream uses scheme: none and ignores this value.
+      LEGACY_AGENT_TOKEN: ${LEGACY_AGENT_TOKEN:-}
+    ports:
+      - "${A2AX_BIND:-127.0.0.1}:${A2AX_PORT:-8080}:8080"
+    volumes:
+      - ${A2AX_CONFIG_FILE:-./deploy/a2ax.docker.yml}:/etc/a2ax/a2ax.yml:ro
+    read_only: true
+    tmpfs:
+      - /tmp:size=1m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    depends_on:
+      - demo
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/.well-known/agent-card.json >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      start_period: 5s
+      retries: 5
+    restart: unless-stopped
+
+  # Demo upstream referenced by deploy/a2ax.docker.yml. It is built from the
+  # same image, so a fresh `docker compose up` needs no external registry.
+  demo:
+    image: ${A2AX_IMAGE:-a2ax}:${VERSION:-dev}
+    container_name: a2ax-demo
+    entrypoint: ["/app/mock-agent"]
+    environment:
+      MOCK_AGENT_ADDR: ":9000"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:9000/healthz >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      start_period: 5s
+      retries: 5
+    restart: unless-stopped

@@ -1,0 +1,70 @@
+name: CI
+
+# Pull-request and main-branch gate. It mirrors the checks release.yml runs
+# before publishing, plus a Compose syntax check:
+#
+#   gofmt -l .                every file must be formatted
+#   go vet ./...              static checks
+#   go build ./...            the module must compile as a whole
+#   go test -race ./...       the suite must pass under the race detector
+#   docker compose config     the deployment manifest must stay valid
+#
+# Docker image builds, published ports and A2A CLI smoke belong to release.yml.
+# No secrets are used here.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# A newer push to the same branch supersedes the run it replaced.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # Direct internet on a runner; the Dockerfile's goproxy.cn default is for
+  # developer machines behind the GFW.
+  GOPROXY: https://proxy.golang.org,direct
+
+jobs:
+  verify:
+    name: Verify
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Go
+        uses: actions/setup-go@v5
+        with:
+          # go.mod pins the minimum toolchain; setup-go honours it.
+          go-version-file: go.mod
+          cache: true
+
+      - name: gofmt
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "these files are not gofmt-ed:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: go build
+        run: go build ./...
+
+      - name: go test (race)
+        run: go test -race ./...
+
+      - name: Compose config
+        env:
+          A2AX_INBOUND_TOKEN: ci-placeholder-token
+        run: docker compose config --quiet

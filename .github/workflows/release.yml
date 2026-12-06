@@ -1,0 +1,472 @@
+name: Release
+
+# Publish an a2ax release. Four jobs:
+#
+#   verify     gofmt / vet / build / test -race / compose config, gate for all below
+#   image      multi-arch image on DockerHub, Quay.io and GHCR
+#   binaries   linux / macOS / Windows archives attached to the GitHub release
+#   checksums  one SHA256SUMS.txt for the whole release
+#
+# Trigger is a *published* GitHub release, not a tag push: the assets land on a
+# release somebody wrote notes for, and `gh release create` / the web UI both
+# work the same. The release tag is the single source of the version.
+#
+# Images:
+#
+#   ariacompute/a2ax:<version>           pinned to that release (DockerHub)
+#   ariacompute/a2ax:latest              whatever was released last (DockerHub)
+#   quay.io/ariacompute/a2ax:<version>   pinned to that release (Quay.io)
+#   quay.io/ariacompute/a2ax:latest      whatever was released last (Quay.io)
+#   ghcr.io/ariacompute/a2ax:<version>   pinned to that release (GHCR)
+#   ghcr.io/ariacompute/a2ax:latest      whatever was released last (GHCR)
+#
+# The tag carries a "v" prefix (`v1.2.0`) but the image tag and archive names use
+# the bare version (`1.2.0`). a2ax has no `version` command, so traceability comes
+# from image labels, archive names and the release tag — no dev sentinel exists.
+#
+# Required repository secrets (Settings -> Secrets and variables -> Actions):
+#   - DOCKERHUB_USERNAME: DockerHub account / org name
+#   - DOCKERHUB_TOKEN:    DockerHub access token with write permission
+#   - QUAY_USERNAME:      Quay.io account / org name
+#   - QUAY_TOKEN:         Quay.io access token with write permission
+#   - ARIACOMPUTE_TOKEN:  GitHub PAT with packages:write, used to push to GHCR
+#
+# No proxy is needed on a runner: GOPROXY is pinned to the upstream mirror and
+# ALPINE_MIRROR to the official CDN; the Dockerfile defaults target developer
+# machines behind the GFW.
+on:
+  release:
+    types: [published]
+
+# One publish at a time: a newer release cancels an in-progress one, so :latest
+# can never be overwritten by an older release that finishes later.
+concurrency:
+  group: release
+  cancel-in-progress: true
+
+env:
+  GO_VERSION: "1.27"
+  IMAGE: ariacompute/a2ax
+  QUAY_IMAGE: quay.io/ariacompute/a2ax
+  GHCR_IMAGE: ghcr.io/ariacompute/a2ax
+  GOPROXY: https://proxy.golang.org,direct
+  ALPINE_MIRROR: https://dl-cdn.alpinelinux.org
+
+jobs:
+  # Fail fast before anything reaches a registry or a release page.
+  verify:
+    name: Verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout the release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name }}
+          fetch-depth: 0
+
+      - name: Install Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: gofmt
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "::error::gofmt needed on:" >&2
+            echo "$unformatted" >&2
+            exit 1
+          fi
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: go build
+        run: go build ./...
+
+      - name: go test (race)
+        run: go test -race ./...
+
+      - name: Compose config
+        env:
+          A2AX_INBOUND_TOKEN: ci-placeholder-token
+        run: docker compose config --quiet
+
+  # ------------------------------------------------------------------ image --
+  image:
+    name: Build & publish the a2ax image
+    needs: [verify]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write # needed to push to GHCR
+    steps:
+      - name: Checkout the release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name }}
+          fetch-depth: 0
+
+      - name: Resolve release metadata
+        id: meta
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Release tag must look like v1.2.3; got '$TAG'." >&2
+            exit 1
+          fi
+          if [ ! -f ./Dockerfile ]; then
+            echo "::error::./Dockerfile is missing at the repository root." >&2
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+          COMMIT="$(git rev-parse --short=7 HEAD)"
+          {
+            echo "tag=${TAG}"
+            echo "version=${VERSION}"
+            echo "commit=${COMMIT}"
+            echo "created=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } >> "$GITHUB_OUTPUT"
+          echo "Publishing ${VERSION} (commit ${COMMIT}) from tag ${TAG}"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Install Go for the A2A CLI smoke
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+
+      - name: Login to DockerHub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Login to Quay.io
+        uses: docker/login-action@v3
+        with:
+          registry: quay.io
+          username: ${{ secrets.QUAY_USERNAME }}
+          password: ${{ secrets.QUAY_TOKEN }}
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.ARIACOMPUTE_TOKEN }}
+
+      # Loaded, not pushed: nothing reaches a registry until the smoke passes.
+      - name: Build the amd64 image locally for the smoke test
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64
+          load: true
+          tags: a2ax:smoke
+          build-args: |
+            GOPROXY=${{ env.GOPROXY }}
+            ALPINE_MIRROR=${{ env.ALPINE_MIRROR }}
+            APK_TIMEOUT=60
+
+      # The shipped config points upstream at the compose host `demo`, which
+      # does not resolve here. Mount a tiny exec-upstream config so the smoke
+      # still exercises the real Agent Card + official A2A task path.
+      - name: Smoke the image
+        run: |
+          set -euo pipefail
+          token=ci-smoke-token
+          cat > "$RUNNER_TEMP/a2ax.smoke.yml" <<'YAML'
+          agent:
+            name: a2ax-release-smoke
+            description: Release smoke gateway
+            version: 1.0.0
+            public_url: http://127.0.0.1:8080
+            skills:
+              - id: chat
+                name: Chat
+                description: Release smoke
+                tags: [chat]
+          server:
+            listen: 0.0.0.0:8080
+            jsonrpc_path: /a2a
+            enable_rest: true
+            auth:
+              scheme: bearer
+              token_env: A2AX_INBOUND_TOKEN
+          upstream:
+            type: exec
+            command: ["/bin/cat"]
+            prompt_mode: stdin
+            timeout: 10s
+            auth: {scheme: none}
+          YAML
+
+          docker run -d --name a2ax-smoke \
+            -e A2AX_INBOUND_TOKEN="$token" \
+            -p 127.0.0.1:8080:8080 \
+            -v "$RUNNER_TEMP/a2ax.smoke.yml:/etc/a2ax/a2ax.yml:ro" \
+            a2ax:smoke
+          cleanup() {
+            docker logs a2ax-smoke || true
+            docker rm -f a2ax-smoke >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          for _ in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:8080/.well-known/agent-card.json >/dev/null 2>&1 && break
+            sleep 1
+          done
+          card=$(curl -fsS http://127.0.0.1:8080/.well-known/agent-card.json)
+          echo "$card"
+          echo "$card" | grep -q '"name":"a2ax-release-smoke"'
+          echo "$card" | grep -q '"protocolVersion":"1.0"'
+
+          output=$(go run github.com/a2aproject/a2a-cli@latest send \
+            -a http://127.0.0.1:8080 \
+            --auth "Bearer $token" \
+            "release image smoke")
+          echo "$output"
+          echo "$output" | grep -q "release image smoke"
+
+      - name: Build and push the multi-arch image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:${{ steps.meta.outputs.version }}
+            ${{ env.IMAGE }}:latest
+            ${{ env.QUAY_IMAGE }}:${{ steps.meta.outputs.version }}
+            ${{ env.QUAY_IMAGE }}:latest
+            ${{ env.GHCR_IMAGE }}:${{ steps.meta.outputs.version }}
+            ${{ env.GHCR_IMAGE }}:latest
+          build-args: |
+            GOPROXY=${{ env.GOPROXY }}
+            ALPINE_MIRROR=${{ env.ALPINE_MIRROR }}
+            APK_TIMEOUT=60
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.title=a2ax
+            org.opencontainers.image.description=A2A v1.0 gateway for existing agent services
+            org.opencontainers.image.version=${{ steps.meta.outputs.version }}
+            org.opencontainers.image.revision=${{ steps.meta.outputs.commit }}
+            org.opencontainers.image.created=${{ steps.meta.outputs.created }}
+            org.opencontainers.image.licenses=MIT
+          provenance: false
+          sbom: false
+
+      - name: Summary
+        run: |
+          {
+            echo "### a2ax images"
+            echo ""
+            echo '```'
+            echo "docker pull ${{ env.IMAGE }}:${{ steps.meta.outputs.version }}"
+            echo "docker pull ${{ env.QUAY_IMAGE }}:${{ steps.meta.outputs.version }}"
+            echo "docker pull ${{ env.GHCR_IMAGE }}:${{ steps.meta.outputs.version }}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # --------------------------------------------------------------- binaries --
+  # Pure Go with CGO_ENABLED=0: cross-compile both binaries on one runner.
+  # Archives include the declarative config and credential template so they are
+  # runnable without a checkout.
+  binaries:
+    name: Binaries ${{ matrix.goos }}/${{ matrix.goarch }}
+    needs: [verify]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+            smoke: true
+          - goos: linux
+            goarch: arm64
+            smoke: false
+          - goos: darwin
+            goarch: amd64
+            smoke: false
+          - goos: darwin
+            goarch: arm64
+            smoke: false
+          - goos: windows
+            goarch: amd64
+            smoke: false
+    steps:
+      - name: Checkout the release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name }}
+          fetch-depth: 0
+
+      - name: Install Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: Resolve the release version
+        id: meta
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Release tag must look like v1.2.3; got '$TAG'." >&2
+            exit 1
+          fi
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Build
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          SUFFIX=""
+          if [ "${{ matrix.goos }}" = "windows" ]; then
+            SUFFIX=".exe"
+          fi
+          CGO_ENABLED=0 GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} \
+            go build -trimpath -ldflags="-s -w" -o "build/a2ax${SUFFIX}" ./cmd/a2ax
+          CGO_ENABLED=0 GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} \
+            go build -trimpath -ldflags="-s -w" -o "build/mock-agent${SUFFIX}" ./examples/mock-agent
+          ls -l build
+
+      - name: Smoke the released binary
+        if: matrix.smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          token=ci-smoke-token
+          cat > "$RUNNER_TEMP/a2ax.smoke.yml" <<'YAML'
+          agent:
+            name: a2ax-binary-smoke
+            description: Release smoke gateway
+            version: 1.0.0
+            public_url: http://127.0.0.1:8080
+            skills:
+              - id: chat
+                name: Chat
+                description: Release smoke
+                tags: [chat]
+          server:
+            listen: 127.0.0.1:8080
+            jsonrpc_path: /a2a
+            enable_rest: true
+            auth:
+              scheme: bearer
+              token_env: A2AX_INBOUND_TOKEN
+          upstream:
+            type: exec
+            command: ["/bin/cat"]
+            prompt_mode: stdin
+            timeout: 10s
+            auth: {scheme: none}
+          YAML
+
+          A2AX_INBOUND_TOKEN="$token" ./build/a2ax serve \
+            --config "$RUNNER_TEMP/a2ax.smoke.yml" --env-file= &
+          pid=$!
+          cleanup() {
+            kill "$pid" >/dev/null 2>&1 || true
+            wait "$pid" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+
+          for _ in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:8080/.well-known/agent-card.json >/dev/null 2>&1 && break
+            sleep 1
+          done
+          card=$(curl -fsS http://127.0.0.1:8080/.well-known/agent-card.json)
+          echo "$card"
+          echo "$card" | grep -q '"name":"a2ax-binary-smoke"'
+          echo "$card" | grep -q '"protocolVersion":"1.0"'
+
+          output=$(go run github.com/a2aproject/a2a-cli@latest send \
+            -a http://127.0.0.1:8080 \
+            --auth "Bearer $token" \
+            "release binary smoke")
+          echo "$output"
+          echo "$output" | grep -q "release binary smoke"
+
+      - name: Package the archive
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          NAME="a2ax-${VERSION}-${{ matrix.goos }}-${{ matrix.goarch }}"
+          mkdir -p dist
+          cp LICENSE README.md a2ax.yml .env.example build/
+          if [ "${{ matrix.goos }}" = "windows" ]; then
+            zip -j -q "dist/${NAME}.zip" \
+              build/a2ax.exe build/mock-agent.exe build/LICENSE build/README.md \
+              build/a2ax.yml build/.env.example
+          else
+            tar -czf "dist/${NAME}.tar.gz" -C build \
+              a2ax mock-agent LICENSE README.md a2ax.yml .env.example
+          fi
+          ls -l dist
+
+      - name: Attach the archive to the release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.release.tag_name }}
+          files: |
+            dist/*
+          fail_on_unmatched_files: true
+
+  # One checksum file for the whole release; per-cell files would overwrite
+  # each other on the release page.
+  checksums:
+    name: Checksums
+    needs: [binaries]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download the release archives
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          gh release download "${{ github.event.release.tag_name }}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --dir dist \
+            --pattern '*.tar.gz' \
+            --pattern '*.zip'
+          ls -1 dist
+
+      - name: Write SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum *.tar.gz *.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Attach the checksums to the release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.release.tag_name }}
+          files: |
+            dist/SHA256SUMS.txt
+          fail_on_unmatched_files: true

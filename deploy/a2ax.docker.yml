@@ -1,0 +1,36 @@
+# a2ax inside a container.
+#
+# Differences from the repository example (a2ax.yml):
+#   * listen is 0.0.0.0:8080 so a published port can reach it; 127.0.0.1 inside
+#     a container is not reachable from the host.
+#   * public_url is a loopback default; docker-compose.yml overrides it with
+#     A2AX_PUBLIC_URL so the Agent Card advertises the host-facing URL.
+#   * the upstream points at the bundled `demo` service from docker-compose.yml,
+#     so an official A2A `send` works right after `docker compose up`.
+#   * A2AX_INBOUND_TOKEN is mandatory: the endpoint is published on the host,
+#     and the process refuses to start when bearer auth has no token.
+agent:
+  name: a2ax-demo
+  description: A2A gateway demo deployed with docker compose
+  version: 1.0.0
+  public_url: http://127.0.0.1:8080
+  skills:
+    - id: chat
+      name: Chat
+      description: Echo through the bundled demo upstream
+      tags: [chat]
+
+server:
+  listen: 0.0.0.0:8080
+  jsonrpc_path: /a2a
+  enable_rest: true
+  auth:
+    scheme: bearer
+    token_env: A2AX_INBOUND_TOKEN
+
+upstream:
+  type: http
+  url: http://demo:9000/invoke
+  timeout: 10s
+  # The bundled mock agent does not check Authorization.
+  auth: {scheme: none}

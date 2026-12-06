@@ -1,0 +1,21 @@
+# a2ax build context: the image needs the Go module, public API, cmd/, internal/,
+# examples/mock-agent for the bundled demo upstream, and deploy/a2ax.docker.yml.
+
+.git
+.github
+.gitignore
+.env
+.env.*
+
+bin/
+artifacts/
+coverage.*
+*.out
+*.local.yml
+*.local.yaml
+
+*.md
+tests/
+Dockerfile
+docker-compose.yml
+.dockerignore

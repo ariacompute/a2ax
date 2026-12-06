@@ -1,0 +1,38 @@
+# a2ax example configuration.
+# Credentials are environment variable names, never values. The values live in
+# .env (gitignored) or in the process environment, which takes precedence.
+agent:
+  name: legacy-agent
+  description: Existing service exposed over A2A v1.0
+  version: 1.0.0
+  public_url: http://127.0.0.1:8080
+  skills:
+    - id: chat
+      name: Chat
+      description: Answer using the existing agent service
+      tags: [chat]
+
+server:
+  listen: 127.0.0.1:8080
+  jsonrpc_path: /a2a
+  enable_rest: true
+  # Remove this block to run without authentication.
+  auth:
+    scheme: bearer
+    token_env: A2AX_INBOUND_TOKEN
+
+upstream:
+  type: http
+  url: http://127.0.0.1:9000/invoke
+  timeout: 30s
+  auth:
+    scheme: bearer
+    token_env: LEGACY_AGENT_TOKEN
+
+# Exec mode example:
+# upstream:
+#   type: exec
+#   command: ["./agent.sh"]
+#   prompt_mode: stdin
+#   timeout: 30s
+#   auth: {scheme: none}
